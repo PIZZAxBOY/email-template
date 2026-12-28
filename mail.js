@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
 import { createTransport } from "nodemailer";
+import addressparser from "nodemailer/lib/addressparser";
 import { ImapFlow } from "imapflow";
 import { checkServerIdentity as defaultCheckServerIdentity } from "node:tls";
 import { convert } from "html-to-text";
@@ -63,18 +64,115 @@ const s = p.spinner({
 });
 
 /**
+ * 校验单个裸邮箱地址是否合法且可被 Nodemailer v11 正常解析
+ * @param {string} email - 单个邮箱地址
+ * @returns {boolean} 是否为有效邮箱地址
+ */
+export function isValidEmailAddress(email) {
+  if (typeof email !== "string") return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed !== email || /[\r\n\s]/.test(trimmed)) {
+    return false;
+  }
+
+  const parsed = addressparser(trimmed);
+  if (parsed.length !== 1 || parsed[0]?.group || parsed[0]?.address !== trimmed) {
+    return false;
+  }
+
+  const atIndex = trimmed.lastIndexOf("@");
+  const domain = atIndex >= 0 ? trimmed.slice(atIndex + 1) : "";
+  return domain.includes(".");
+}
+
+/**
+ * 构造符合 RFC 5322 与 Nodemailer v11 规则的 From 头字符串
+ * @param {string} username - 发件人显示名
+ * @param {string} account - 发件邮箱地址
+ * @returns {string} 格式化后的 From 字符串
+ */
+export function formatFromAddress(username, account) {
+  const trimmedAccount = String(account || "").trim();
+  if (!isValidEmailAddress(trimmedAccount)) {
+    throw new Error(MESSAGES.ERRORS.INVALID_EMAIL);
+  }
+
+  const sanitizedName = String(username || "")
+    .replace(/[\r\n]+/g, " ")
+    .trim();
+  if (!sanitizedName) {
+    return trimmedAccount;
+  }
+
+  const needsQuotes = /[()<>@,;:\\".[\]]/.test(sanitizedName);
+  const displayName = needsQuotes
+    ? `"${sanitizedName.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+    : sanitizedName;
+
+  return `${displayName} <${trimmedAccount}>`;
+}
+
+/**
+ * 规范化已有配置中的 From 字段，兼容升级前未加引号的特殊显示名
+ * @param {string} from - 原始 From 字段
+ * @returns {string} 规范化后的 From 字段
+ */
+export function normalizeFromAddress(from) {
+  if (typeof from !== "string") {
+    return from;
+  }
+
+  const trimmed = from.trim();
+  const parsed = addressparser(trimmed);
+  if (parsed.length === 1 && !parsed[0]?.group && parsed[0]?.address) {
+    return trimmed;
+  }
+
+  const match = trimmed.match(/^(.*)<([^<>\s]+)>\s*$/);
+  if (match) {
+    const [, rawName, rawAddress] = match;
+    const address = rawAddress.trim();
+    if (isValidEmailAddress(address)) {
+      const name = rawName.trim().replace(/^"(.*)"$/, "$1");
+      return formatFromAddress(name, address);
+    }
+  }
+
+  return trimmed;
+}
+
+/**
+ * 解析包含多个收件人的文本（支持逗号与换行分隔）并去重
+ * @param {string} text - 收件人文本
+ * @returns {string[]} 有效的唯一邮箱地址数组
+ * @throws {Error} 如果没有有效的邮箱地址
+ */
+export function parseRecipientEmails(text) {
+  const emails = String(text || "")
+    .split(/[,，\r\n]/)
+    .map((email) => email.trim())
+    .filter((email) => isValidEmailAddress(email));
+
+  if (emails.length === 0) {
+    throw new Error(MESSAGES.ERRORS.INVALID_EMAIL);
+  }
+
+  return Array.from(new Set(emails));
+}
+
+/**
  * 验证邮箱地址字符串
  * @param {string} value - 包含邮箱地址的字符串
  * @returns {string[]} 有效的邮箱地址数组
  * @throws {Error} 如果没有有效的邮箱地址
  */
-function validateEmails(value) {
+export function validateEmails(value) {
   if (!value) throw new Error(MESSAGES.ERRORS.NO_EMAIL);
 
   const recipients = value
     .split(/[,，]/) // 支持中英文逗号
     .map((email) => email.trim())
-    .filter((email) => /\S+@\S+\.\S+/.test(email));
+    .filter((email) => isValidEmailAddress(email));
 
   if (recipients.length === 0) throw new Error(MESSAGES.ERRORS.INVALID_EMAIL);
 
@@ -93,6 +191,18 @@ function validateEmailInput(value) {
   } catch (error) {
     return error.message;
   }
+}
+
+/**
+ * 验证单个邮箱地址输入（用于账号配置）
+ * @param {string} value - 单个邮箱地址
+ * @returns {string|undefined} 错误信息或 undefined（验证通过）
+ */
+function validateSingleEmailInput(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return MESSAGES.ERRORS.NO_EMAIL;
+  if (!isValidEmailAddress(trimmed)) return MESSAGES.ERRORS.INVALID_EMAIL;
+  return undefined;
 }
 
 /**
@@ -422,23 +532,7 @@ async function getRecipients(useFile) {
   if (useFile) {
     const sendbox = Bun.file(CONFIG.SENDBOX_FILE);
     const text = await sendbox.text();
-
-    // 按换行符和逗号分割，支持多种分隔符
-    const emails = text
-      .split(/[,，\n]/)
-      .map((email) => email.trim())
-      .filter((email) => email.length > 0);
-
-    // 验证每个邮箱地址
-    const validEmails = emails.filter((email) => /\S+@\S+\.\S+/.test(email));
-
-    if (validEmails.length === 0) {
-      throw new Error(MESSAGES.ERRORS.INVALID_EMAIL);
-    }
-
-    // 使用 Set 去重
-    const uniqueRecipients = new Set(validEmails);
-    return Array.from(uniqueRecipients);
+    return parseRecipientEmails(text);
   }
 
   // 手动输入收件人邮箱地址
@@ -463,7 +557,7 @@ function getSenderEmail(account) {
     account?.imap?.auth?.user ||
     account?.smtp?.auth?.user ||
     account?.auth?.user ||
-    account?.from?.match(/<([^>]+)>/)?.[1] ||
+    account?.from?.match(/<([^<>]+)>\s*$/)?.[1] ||
     account?.from;
 
   if (!senderEmail) {
@@ -765,9 +859,9 @@ export function getConfiguredAccountEmails(accounts) {
         account?.imap?.auth?.user,
         account?.smtp?.auth?.user,
         account?.auth?.user,
-        account?.smtp?.from?.match(/<([^>]+)>/)?.[1],
+        account?.smtp?.from?.match(/<([^<>]+)>\s*$/)?.[1],
         account?.smtp?.from,
-        account?.from?.match(/<([^>]+)>/)?.[1],
+        account?.from?.match(/<([^<>]+)>\s*$/)?.[1],
         account?.from,
       ])
       .map(normalizeEmailAddress)
@@ -850,7 +944,7 @@ async function sendMails(
       }
 
       let mailOptions = {
-        from: smtpConfig.from,
+        from: normalizeFromAddress(smtpConfig.from),
         to: recipient,
         subject: selectedEmail.subject,
         text: textContent,
@@ -1006,9 +1100,9 @@ async function setAccount(option) {
     await p.text({
       message: "邮箱账号",
       placeholder: "example@email.com",
-      validate: validateEmailInput,
+      validate: validateSingleEmailInput,
     }),
-  );
+  ).trim();
 
   const password = checkCancel(
     host !== "gmail"
@@ -1039,16 +1133,17 @@ async function setAccount(option) {
   );
 
   const hostMap = await loadConfig(CONFIG.HOSTS_FILE);
+  const formattedFrom = formatFromAddress(username, account);
   if (host !== "gmail") {
     hostMap[host].imap.auth.user = account;
     hostMap[host].imap.auth.pass = password;
     hostMap[host].smtp.auth.user = account;
     hostMap[host].smtp.auth.pass = password;
-    hostMap[host].smtp.from = `${username} <${account}>`;
+    hostMap[host].smtp.from = formattedFrom;
   } else {
     hostMap[host].imap.auth.user = account;
     hostMap[host].smtp.auth.user = account;
-    hostMap[host].smtp.from = `${username} <${account}>`;
+    hostMap[host].smtp.from = formattedFrom;
   }
 
   const since = new Date(Date.now() - CONFIG.MS_PER_DAY * range);
